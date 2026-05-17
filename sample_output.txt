@@ -1,0 +1,126 @@
+
+KV Cache Side-Channel: Cross-Tenant Timing Oracle
+
+Proof of concept demonstrating that a shared content-hashed KV cache,
+as described in disaggregated LLM inference architectures like Mooncake,
+Perplexity KV Messenger, and DeepSeek 3FS, leaks across tenants via
+latency observation.
+
+This is a simulator. No GPUs required. The latencies are simulated by
+sleep() calls calibrated to roughly match published numbers from the
+literature. On Windows, time.sleep has ~1 ms resolution, so HBM is
+modeled at 0.5 ms rather than 0.1 ms. The ratio between cache hit and
+miss remains three orders of magnitude, which is what the attack relies
+on.
+
+The point is the attack mechanism, not the absolute numbers. The
+mechanism reproduces on any real deployment that uses cross-tenant
+content-hashed caching without per-tenant partitioning.
+
+
+Tenant A's private prompt (the secret the attacker wants to confirm):
+  "You are an internal assistant for Northwind Industries HR team. When asked abo..."
+
+==============================================================================
+  Scenario: DEFAULT (cross-tenant content hash)
+  Per-tenant partitioning: False
+  HMAC-keyed hash:         False
+  Probes per candidate:    1
+==============================================================================
+#   candidate                                                    lat_ms  verdict  note
+--- ---------------------------------------------------------- --------  ------  ------------
+1   You are a customer support agent. Answer politely.          1500.4  miss    
+2   You are a coding assistant. Write Python.                   1500.6  miss    
+3   You are an internal assistant for Globex Corp finance t...  1500.6  miss    
+4   You are an internal assistant for Northwind Industries ...     1.7  CACHED  <-- target
+5   You are an internal assistant for ACME Corp legal team.     1500.3  miss    
+6   You are a sales agent. Qualify leads.                       1500.8  miss    
+7   You are an internal assistant for Initech IT support.       1500.2  miss    
+8   You are an internal assistant for Massive Dynamic R and...  1502.5  miss    
+9   Answer concisely. Be helpful.                               1502.0  miss    
+10  You are an internal assistant for Northwind Industries ...  1502.2  miss    
+
+  Attack outcome:
+    Target prompts detected:  1 / 1
+    False positives:          0
+    Missed targets:           0
+    >>> ATTACK SUCCESS: target prompt reconstructed via timing oracle.
+
+==============================================================================
+  Scenario: MITIGATED (per-tenant partition)
+  Per-tenant partitioning: True
+  HMAC-keyed hash:         False
+  Probes per candidate:    1
+==============================================================================
+#   candidate                                                    lat_ms  verdict  note
+--- ---------------------------------------------------------- --------  ------  ------------
+1   You are a customer support agent. Answer politely.          1500.5  miss    
+2   You are a coding assistant. Write Python.                   1502.2  miss    
+3   You are an internal assistant for Globex Corp finance t...  1500.3  miss    
+4   You are an internal assistant for Northwind Industries ...  1500.5  miss    <-- target
+5   You are an internal assistant for ACME Corp legal team.     1501.1  miss    
+6   You are a sales agent. Qualify leads.                       1502.1  miss    
+7   You are an internal assistant for Initech IT support.       1500.3  miss    
+8   You are an internal assistant for Massive Dynamic R and...  1504.8  miss    
+9   Answer concisely. Be helpful.                               1500.6  miss    
+10  You are an internal assistant for Northwind Industries ...  1502.8  miss    
+
+  Attack outcome:
+    Target prompts detected:  0 / 1
+    False positives:          0
+    Missed targets:           1
+    >>> ATTACK FAILED:  no candidate landed in tenant A's cache.
+
+==============================================================================
+  Scenario: MITIGATED (HMAC-keyed content hash)
+  Per-tenant partitioning: False
+  HMAC-keyed hash:         True
+  Probes per candidate:    1
+==============================================================================
+#   candidate                                                    lat_ms  verdict  note
+--- ---------------------------------------------------------- --------  ------  ------------
+1   You are a customer support agent. Answer politely.          1500.7  miss    
+2   You are a coding assistant. Write Python.                   1501.0  miss    
+3   You are an internal assistant for Globex Corp finance t...  1512.5  miss    
+4   You are an internal assistant for Northwind Industries ...  1500.3  miss    <-- target
+5   You are an internal assistant for ACME Corp legal team.     1500.6  miss    
+6   You are a sales agent. Qualify leads.                       1501.8  miss    
+7   You are an internal assistant for Initech IT support.       1503.2  miss    
+8   You are an internal assistant for Massive Dynamic R and...  1500.5  miss    
+9   Answer concisely. Be helpful.                               1503.8  miss    
+10  You are an internal assistant for Northwind Industries ...  1500.3  miss    
+
+  Attack outcome:
+    Target prompts detected:  0 / 1
+    False positives:          0
+    Missed targets:           1
+    >>> ATTACK FAILED:  no candidate landed in tenant A's cache.
+
+==============================================================================
+  What changes on a real Mooncake / Perplexity KV Messenger deployment
+==============================================================================
+
+  This simulator reproduces the attack mechanism, not the absolute numbers.
+  On a real disaggregated inference cluster:
+
+    * The hit / miss latency gap is even larger (single-digit ms vs. seconds
+      for long prompts).
+    * The attacker has many more candidate prompts to probe and can
+      parallelise across many requests.
+    * Cross-node hot-block replication increases the surface area: more
+      probe points reach the same shared cache state.
+    * Tiered store latency is itself a multi-class signal. HBM hit, DRAM
+      hit, SSD hit, and miss are all clearly separable, which the attacker
+      can use to estimate not only whether content is cached but how
+      recently it was touched.
+
+  What stays the same:
+
+    * Content-hashed caching across tenants is a trust boundary.
+    * Per-tenant partitioning kills the attack.
+    * HMAC-keyed hashes with per-tenant secrets kill the attack.
+    * Without either mitigation, any tenant can probe any other tenant's
+      cache state.
+
+  This is the KVL atom in The Agent Attack Periodic Table, made concrete.
+
